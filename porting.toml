@@ -54,7 +54,7 @@ result = "2026-10-30: the resolve step ran to completion and reported the 64 pat
 [[area.evidence]]
 kind = "source"
 reference = ".github/workflows/build-linux-toolchain.yml"
-result = "Workflow that builds a clean UniXNU Linux toolchain inside a Debian 13 (trixie) container at /opt/unixnu-linux, verifies cross clang builtins and shared library dependencies, and uploads the tarball, /usr/bin shims, manifest and SHA256SUMS as a downloadable artifact"
+result = "Workflow that builds a clean UniXNU Linux toolchain inside a Debian 13 (trixie) container at /opt/unixnu-linux, verifies cross clang builtins and shared library dependencies without early-closing pipes under pipefail, and uploads the tarball, /usr/bin shims, manifest and SHA256SUMS as a downloadable artifact"
 
 [[area]]
 id = "firmware"

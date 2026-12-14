@@ -82,10 +82,12 @@ jobs:
             /*) ;;
             *) echo "::error::install_prefix must be an absolute path: $INSTALL_PREFIX"; exit 1 ;;
           esac
-          if printf '%s' "$INSTALL_PREFIX" | grep -q '[[:space:]]'; then
-            echo "::error::install_prefix must not contain whitespace: $INSTALL_PREFIX"
-            exit 1
-          fi
+          case "$INSTALL_PREFIX" in
+            *[[:space:]]*)
+              echo "::error::install_prefix must not contain whitespace: $INSTALL_PREFIX"
+              exit 1
+              ;;
+          esac
 
           mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
 
@@ -109,7 +111,7 @@ jobs:
 
               echo "=== Container environment ==="
               cat /etc/os-release
-              ldd --version | head -n 1
+              ldd --version | awk "NR==1"
               echo "CPUs: $(nproc)"
               df -h / /var/tmp
 
@@ -121,8 +123,9 @@ jobs:
                 python3 /src/UniXNU/scripts/linux/setup-toolchain.py --check --llvm-config /usr/bin/llvm-config
 
               echo "=== Verify cross clang XNU builtins ==="
-              printf "#if __has_builtin(__builtin_xnu_type_summary)\nok\n#endif\n" \
-                | "$PREFIX/llvm/bin/clang" -target arm64e-apple-macos26.0 -E - | grep -qx ok
+              builtin_out="$(printf "#if __has_builtin(__builtin_xnu_type_summary)\nok\n#endif\n" \
+                | "$PREFIX/llvm/bin/clang" -target arm64e-apple-macos26.0 -E -)"
+              printf "%s\n" "$builtin_out" | awk "\$0 == \"ok\" { ok=1 } END { exit !ok }"
 
               echo "=== Verify executables and shared library dependencies ==="
               for bin in \
@@ -136,11 +139,14 @@ jobs:
                 "$PREFIX/bin/lzfse"; do
                 test -x "$bin"
                 echo "--- ldd $bin ---"
-                ldd "$bin"
-                if ldd "$bin" | grep -q "not found"; then
-                  echo "::error::missing shared library for $bin"
-                  exit 1
-                fi
+                ldd_out="$(ldd "$bin")"
+                printf "%s\n" "$ldd_out"
+                case "$ldd_out" in
+                  *"not found"*)
+                    echo "::error::missing shared library for $bin"
+                    exit 1
+                    ;;
+                esac
               done
 
               mkdir -p /out/usr-bin-shims
@@ -160,7 +166,7 @@ jobs:
                 cat /etc/os-release
                 echo ""
                 echo "=== glibc ==="
-                ldd --version | head -n 1
+                ldd --version | awk "NR==1"
                 echo ""
                 echo "=== host llvm-config ==="
                 /usr/bin/llvm-config --version --bindir --libdir --includedir
