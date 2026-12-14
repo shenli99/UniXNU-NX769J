@@ -51,6 +51,11 @@ command = "./unixnu status --json -D ../UniXNU-NX769J"
 revision = "dd97bc4b307f77df2f6189b7c92881133cc24ac3"
 result = "2026-10-30: the resolve step ran to completion and reported the 64 patches of patches/xnu/series in order with every selected component at its pinned revision. python3 scripts/porting-record.py check --device ../UniXNU-NX769J then reported 13 structured areas checked, and scripts/check-repository.py reported the repository structure consistent."
 
+[[area.evidence]]
+kind = "source"
+reference = ".github/workflows/build-linux-toolchain.yml"
+result = "Workflow that builds a clean UniXNU Linux toolchain inside a Debian 13 (trixie) container at /opt/unixnu-linux, verifies cross clang builtins and shared library dependencies, and uploads the tarball, /usr/bin shims, manifest and SHA256SUMS as a downloadable artifact"
+
 [[area]]
 id = "firmware"
 status = "host-verified"

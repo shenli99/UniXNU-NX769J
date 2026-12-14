@@ -1,0 +1,227 @@
+name: Build Linux toolchain (Debian 13)
+
+# Builds a clean UniXNU Linux toolchain inside a Debian 13 (trixie) container
+# so that glibc, libstdc++, OpenSSL, libbsd and libclang-19 match a Debian 13
+# WSL host natively, then exports the installed tree and /usr/bin shims as a
+# downloadable artifact.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-linux-toolchain.yml'
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: UniXNU git ref providing scripts/linux/setup-toolchain.py
+        required: true
+        default: main
+      debian_image:
+        description: Debian container image matching the local Linux host
+        required: true
+        default: debian:trixie
+      install_prefix:
+        description: Toolchain installation prefix (baked into RPATH and wrappers)
+        required: true
+        default: /opt/unixnu-linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-toolchain-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UNIXNU_REF: ${{ inputs.unixnu_ref || 'main' }}
+  DEBIAN_IMAGE: ${{ inputs.debian_image || 'debian:trixie' }}
+  INSTALL_PREFIX: ${{ inputs.install_prefix || '/opt/unixnu-linux' }}
+
+jobs:
+  build-toolchain:
+    name: Build and package toolchain (${{ inputs.debian_image || 'debian:trixie' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Free host disk space
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h / "$RUNNER_TEMP"
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/.ghcup
+          echo "=== Disk after cleanup ==="
+          df -h / "$RUNNER_TEMP"
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_REF }}
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Record UniXNU revision
+        id: unixnu
+        run: |
+          set -euo pipefail
+          sha=$(git -C UniXNU rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "UniXNU ref: $UNIXNU_REF ($sha)"
+
+      - name: Build and package toolchain in Debian container
+        env:
+          UNIXNU_SHA: ${{ steps.unixnu.outputs.sha }}
+        run: |
+          set -euo pipefail
+          case "$INSTALL_PREFIX" in
+            /*) ;;
+            *) echo "::error::install_prefix must be an absolute path: $INSTALL_PREFIX"; exit 1 ;;
+          esac
+          if printf '%s' "$INSTALL_PREFIX" | grep -q '[[:space:]]'; then
+            echo "::error::install_prefix must not contain whitespace: $INSTALL_PREFIX"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+
+          docker pull "$DEBIAN_IMAGE"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e PREFIX="$INSTALL_PREFIX" \
+            -e UNIXNU_REF="$UNIXNU_REF" \
+            -e UNIXNU_SHA="$UNIXNU_SHA" \
+            -e DEBIAN_IMAGE="$DEBIAN_IMAGE" \
+            -v "$GITHUB_WORKSPACE/UniXNU:/src/UniXNU:ro" \
+            -v "$RUNNER_TEMP/work:/var/tmp" \
+            -v "$RUNNER_TEMP/out:/out" \
+            "$DEBIAN_IMAGE" \
+            bash -euo pipefail -c '
+              trap '\''echo "::error title=Container toolchain build::$BASH_COMMAND"'\'' ERR
+
+              apt-get update -qq
+              apt-get install -y --no-install-recommends \
+                python3 ca-certificates zstd tar file
+
+              echo "=== Container environment ==="
+              cat /etc/os-release
+              ldd --version | head -n 1
+              echo "CPUs: $(nproc)"
+              df -h / /var/tmp
+
+              UNIXNU_TOOLCHAIN="$PREFIX" TMPDIR=/var/tmp \
+                python3 /src/UniXNU/scripts/linux/setup-toolchain.py "$PREFIX" -j "$(nproc)"
+
+              echo "=== Host dependency check ==="
+              UNIXNU_TOOLCHAIN="$PREFIX" \
+                python3 /src/UniXNU/scripts/linux/setup-toolchain.py --check --llvm-config /usr/bin/llvm-config
+
+              echo "=== Verify cross clang XNU builtins ==="
+              printf "#if __has_builtin(__builtin_xnu_type_summary)\nok\n#endif\n" \
+                | "$PREFIX/llvm/bin/clang" -target arm64e-apple-macos26.0 -E - | grep -qx ok
+
+              echo "=== Verify executables and shared library dependencies ==="
+              for bin in \
+                "$PREFIX/llvm/bin/clang" \
+                "$PREFIX/CommandLineTools/usr/bin/ld" \
+                "$PREFIX/CommandLineTools/usr/bin/libtool" \
+                "$PREFIX/CommandLineTools/usr/bin/lipo" \
+                "$PREFIX/CommandLineTools/usr/bin/nm" \
+                "$PREFIX/CommandLineTools/usr/libexec/migcom" \
+                "$PREFIX/XcodeDefault.xctoolchain/usr/bin/iig" \
+                "$PREFIX/bin/lzfse"; do
+                test -x "$bin"
+                echo "--- ldd $bin ---"
+                ldd "$bin"
+                if ldd "$bin" | grep -q "not found"; then
+                  echo "::error::missing shared library for $bin"
+                  exit 1
+                fi
+              done
+
+              mkdir -p /out/usr-bin-shims
+              for shim in xcrun plutil codesign; do
+                test -x "/usr/bin/$shim"
+                install -m 0755 "/usr/bin/$shim" "/out/usr-bin-shims/$shim"
+              done
+
+              {
+                echo "unixnu_ref=$UNIXNU_REF"
+                echo "unixnu_sha=$UNIXNU_SHA"
+                echo "debian_image=$DEBIAN_IMAGE"
+                echo "install_prefix=$PREFIX"
+                echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                echo ""
+                echo "=== /etc/os-release ==="
+                cat /etc/os-release
+                echo ""
+                echo "=== glibc ==="
+                ldd --version | head -n 1
+                echo ""
+                echo "=== host llvm-config ==="
+                /usr/bin/llvm-config --version --bindir --libdir --includedir
+                echo ""
+                echo "=== cross clang ==="
+                "$PREFIX/llvm/bin/clang" --version
+                echo ""
+                echo "=== host packages ==="
+                dpkg-query -W -f="\${Package}\t\${Version}\n" \
+                  clang llvm-dev libclang-dev libbsd-dev libssl-dev uuid-dev zlib1g-dev \
+                  2>/dev/null || true
+                echo ""
+                echo "=== ldd summary ==="
+                for bin in \
+                  "$PREFIX/llvm/bin/clang" \
+                  "$PREFIX/CommandLineTools/usr/bin/ld" \
+                  "$PREFIX/CommandLineTools/usr/libexec/migcom" \
+                  "$PREFIX/XcodeDefault.xctoolchain/usr/bin/iig" \
+                  "$PREFIX/bin/lzfse"; do
+                  echo "--- $bin ---"
+                  ldd "$bin"
+                done
+              } > /out/MANIFEST.txt
+
+              PARENT="$(dirname "$PREFIX")"
+              BASE="$(basename "$PREFIX")"
+              tar -C "$PARENT" --zstd -cf /out/unixnu-linux-debian13.tar.zst "$BASE"
+
+              (
+                cd /out
+                sha256sum unixnu-linux-debian13.tar.zst usr-bin-shims/* MANIFEST.txt > SHA256SUMS
+              )
+
+              ls -lh /out /out/usr-bin-shims
+              cat /out/SHA256SUMS
+            '
+
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## UniXNU Linux Toolchain (Debian 13)"
+            echo ""
+            echo "- **UniXNU**: \`$UNIXNU_REF\` (\`${{ steps.unixnu.outputs.sha }}\`)"
+            echo "- **Image**: \`$DEBIAN_IMAGE\`"
+            echo "- **Prefix**: \`$INSTALL_PREFIX\`"
+            echo ""
+            echo "### Artifacts"
+            echo '```'
+            ls -lh "$RUNNER_TEMP/out"
+            echo '```'
+            echo "### SHA256SUMS"
+            echo '```'
+            cat "$RUNNER_TEMP/out/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload toolchain artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-linux-toolchain-debian13
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 30
